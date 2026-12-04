@@ -1,0 +1,5 @@
+export class AvatarMotion {
+ constructor(root){this.head=root.getObjectByName('Head');this.chest=root.getObjectByName('Chest');this.state='idle';this.start=performance.now();this.strength=1;this.reduced=matchMedia('(prefers-reduced-motion: reduce)');}
+ play(state){if(state===this.state)return;this.state=state;this.start=performance.now()}
+ update(now){if(!this.head||!this.chest)return;let t=(now-this.start)/1000, x=0,y=0,z=0,c=0;const s=this.state;const wave=(duration)=>Math.sin(Math.PI*Math.min(1,t/duration));if(!this.reduced.matches&&s!=='dragging'){c=.009*Math.sin(now/650);if(s==='hover')y=.12; if(s==='thinking')z=.13* Math.min(1,t*3);if(s==='greeting'||s==='responding')x=.13*wave(1.1);if(s==='navigation')y=.16*wave(1.5);if(['greeting','responding','navigation'].includes(s)&&t>1.5)this.play('idle');}const k=.16;for(const [axis,target] of [['x',x],['y',y],['z',z]])this.head.rotation[axis]+=(target*this.strength-this.head.rotation[axis])*k;this.chest.rotation.x+=(c*this.strength-this.chest.rotation.x)*k;}
+}
