@@ -113,6 +113,14 @@ export default {async fetch(request,env){
   }
   if(p==='/admin/courses'&&m==='GET')return user?response(coursesHTML,200,{'content-type':'text/html; charset=utf-8'}):Response.redirect(url.origin+'/login',302);
   if(p==='/admin-courses.js'&&m==='GET')return user?response(coursesJS,200,{'content-type':'text/javascript; charset=utf-8'}):authFail();
+  if(p==='/api/admin/courses/schema'&&m==='GET'){
+   if(!user)return authFail();
+   const info=await env.DB.prepare('PRAGMA table_info(courses)').all();
+   const columns=(info.results||[]).map(x=>({name:x.name,type:x.type,notnull:Boolean(x.notnull),primary_key:Boolean(x.pk),default_value:x.dflt_value??null}));
+   if(!columns.length)return fail('找不到 courses 資料表',503);
+   const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM courses').first();
+   return json({table:'courses',columns,row_count:count?.n??0,read_only:true,delete_enabled:false});
+  }
   if(p==='/api/admin/courses'&&m==='GET'){
    if(!user)return authFail();
    const info=await env.DB.prepare('PRAGMA table_info(courses)').all();
