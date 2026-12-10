@@ -1,0 +1,113 @@
+// ISPL CMS V0.2 Hotfix02-E14C — Dashboard single-file, Staging-only USB auth acceptance build.
+// No Cloudflare Access JWT validation in this build. Do not expose as production CMS.
+const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
+const fail=(message,status)=>json({error:message},status);
+const encoder=new TextEncoder();
+const hex=bytes=>Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('');
+async function sha(text){return hex(await crypto.subtle.digest('SHA-256',encoder.encode(text)));}
+function cookies(request){return Object.fromEntries((request.headers.get('cookie')||'').split(';').map(x=>x.trim().split('=').map(decodeURIComponent)).filter(x=>x.length===2));}
+const COOKIE='__Host-ispl_session';
+const authHeaders={'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY','content-security-policy':"default-src 'self'; script-src 'self'; connect-src 'self' http://127.0.0.1:18766; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
+function response(body,status=200,headers={}){return new Response(body,{status,headers:{...authHeaders,...headers}});}
+function authFail(){return fail('請先登入',401);}
+async function session(request,env){const token=cookies(request)[COOKIE];if(!token||!/^[a-f0-9]{64}$/.test(token))return null;const id=await sha(token);const row=await env.DB.prepare('SELECT actor,csrf,expires_at FROM admin_sessions WHERE id=?').bind(id).first();if(!row||row.expires_at<=Date.now())return null;return row;}
+function originOk(request){const origin=request.headers.get('origin');return origin===new URL(request.url).origin;}
+function clearCookie(){return COOKIE+'=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0';}
+const loginHTML=`<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ISPL USB 授權登入</title><style>body{font-family:system-ui;background:#f4f7fb;color:#0a2d5c;display:grid;place-items:center;min-height:90vh}.box{background:white;border:1px solid #d9dde7;border-radius:14px;padding:30px;width:min(430px,85vw)}button,input{width:100%;box-sizing:border-box;padding:12px;margin:10px 0;border-radius:8px;border:1px solid #d9dde7}button{background:#0a2d5c;color:white}#msg{white-space:pre-wrap}</style><div class="box"><h2>ISPL Teaching CMS</h2><p>USB 插入 → 簽章驗證 → 拔出 → 登入</p><label>管理員 Email<input id="email" type="email" autocomplete="username"></label><button id="go">開始 USB 授權</button><p id="msg" role="status">請先啟動本機 ISPL Key Agent。</p></div><script src="/usb-login.js"></script></html>`;
+const rnd=()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,'0')).join('');
+const validEmail=e=>typeof e==='string'&&e.length<=254&&/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
+async function usbStart(request,env){
+ if(!originOk(request))return fail('Origin 不符',403);
+ const ip=request.headers.get('cf-connecting-ip')||'unknown',now=Date.now(),ipkey=await sha(ip+'|'+(env.LOGIN_PEPPER||''));
+ const attempt=await env.DB.prepare('SELECT count,reset_at FROM login_attempts WHERE id=?').bind(ipkey).first();
+ if(attempt&&attempt.reset_at>now&&attempt.count>=10)return fail('登入嘗試過多',429);
+ const data=await request.json().catch(()=>({})),email=String(data.email||'').trim().toLowerCase();
+ if(!validEmail(email))return fail('Email 格式錯誤',400);
+ const key=await env.DB.prepare('SELECT credential_id FROM admin_usb_keys WHERE actor=? AND revoked_at IS NULL LIMIT 1').bind(email).first();
+ if(!key)return fail('未授權的管理員',401);
+ const id=crypto.randomUUID(),challenge=rnd();
+ await env.DB.prepare('INSERT INTO usb_challenges(id,actor,challenge,ip_hash,expires_at,state) VALUES(?,?,?,?,?,?)').bind(id,email,challenge,ipkey,now+120000,'pending').run();
+ return json({id,challenge,origin:new URL(request.url).origin,expires_at:now+120000});
+}
+async function usbPrepare(request,env){
+ if(!originOk(request))return fail('Origin 不符',403);
+ const d=await request.json().catch(()=>({}));
+ if(typeof d.id!=='string'||typeof d.signature!=='string'||typeof d.credential_id!=='string')return fail('授權資料無效',400);
+ const row=await env.DB.prepare('SELECT * FROM usb_challenges WHERE id=?').bind(d.id).first();
+ if(!row||row.state!=='pending'||row.expires_at<=Date.now())return fail('授權已過期',401);
+ const ipkey=await sha((request.headers.get('cf-connecting-ip')||'unknown')+'|'+(env.LOGIN_PEPPER||''));
+ if(ipkey!==row.ip_hash)return fail('來源不符',403);
+ const cred=await env.DB.prepare('SELECT public_jwk FROM admin_usb_keys WHERE actor=? AND credential_id=? AND revoked_at IS NULL').bind(row.actor,d.credential_id).first();
+ if(!cred)return fail('金鑰未註冊',401);
+ let verified=false;
+ try{
+  const pub=await crypto.subtle.importKey('jwk',JSON.parse(cred.public_jwk),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+  const bytes=Uint8Array.from(atob(d.signature),c=>c.charCodeAt(0));
+  const message=encoder.encode('ISPL-USB-AUTH-V1\n'+row.id+'\n'+row.challenge+'\n'+new URL(request.url).origin);
+  verified=await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},pub,bytes,message);
+ }catch{}
+ if(!verified){await env.DB.prepare('INSERT INTO login_attempts(id,count,reset_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET count=CASE WHEN reset_at<? THEN 1 ELSE count+1 END,reset_at=CASE WHEN reset_at<? THEN ? ELSE reset_at END').bind(ipkey,1,Date.now()+900000,Date.now(),Date.now(),Date.now()+900000).run();return fail('金鑰簽章錯誤',401);}
+ const updated=await env.DB.prepare("UPDATE usb_challenges SET state='signed',credential_id=? WHERE id=? AND state='pending' AND expires_at>?").bind(d.credential_id,row.id,Date.now()).run();
+ if(updated.meta.changes!==1)return fail('授權狀態已改變',409);
+ return json({ok:true,stage:'remove_usb'});
+}
+async function usbFinish(request,env){
+ if(!originOk(request))return fail('Origin 不符',403);
+ const d=await request.json().catch(()=>({}));
+ if(typeof d.id!=='string')return fail('無效授權',400);
+ const row=await env.DB.prepare('SELECT * FROM usb_challenges WHERE id=?').bind(d.id).first();
+ if(!row||row.state!=='signed'||row.expires_at<=Date.now())return fail('授權逾時',401);
+ const ipkey=await sha((request.headers.get('cf-connecting-ip')||'unknown')+'|'+(env.LOGIN_PEPPER||''));
+ if(row.ip_hash!==ipkey)return fail('來源不符',403);
+  // The local Agent releases this pre-signed receipt only after observing drive removal.
+  // Cryptographically authenticates the receipt, NOT physical hardware removal.
+  if(typeof d.removal_receipt!=='string'||!/^[A-Za-z0-9+/]{86}==$/.test(d.removal_receipt))return fail('拔除回執格式無效',400);
+  const cred=await env.DB.prepare('SELECT public_jwk FROM admin_usb_keys WHERE actor=? AND credential_id=? AND revoked_at IS NULL').bind(row.actor,row.credential_id).first();
+  if(!cred)return fail('金鑰未註冊或已撤銷',401);
+  let receiptVerified=false;
+  try {
+   const pub=await crypto.subtle.importKey('jwk',JSON.parse(cred.public_jwk),{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+   const signature=Uint8Array.from(atob(d.removal_receipt),c=>c.charCodeAt(0));
+   const message=encoder.encode('ISPL-USB-REMOVAL-V1\n'+row.id+'\n'+row.challenge+'\n'+row.credential_id+'\n'+new URL(request.url).origin);
+   receiptVerified=await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},pub,signature,message);
+  }catch{}
+  if(!receiptVerified)return fail('拔除回執簽章無效',401);
+ const done=await env.DB.prepare("UPDATE usb_challenges SET state='used' WHERE id=? AND state='signed' AND expires_at>?").bind(row.id,Date.now()).run();
+ if(done.meta.changes!==1)return fail('授權已使用',409);
+ const token=rnd(),csrf=rnd();
+ await env.DB.prepare('INSERT INTO admin_sessions(id,actor,csrf,expires_at) VALUES(?,?,?,?)').bind(await sha(token),row.actor,csrf,Date.now()+28800000).run();
+ await env.DB.prepare('INSERT INTO audit_log(actor,action,detail) VALUES(?,?,?)').bind(row.actor,'auth.usb.login',row.credential_id).run();
+ return response(JSON.stringify({ok:true}),200,{'content-type':'application/json','set-cookie':COOKIE+'='+token+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=28800'});
+}
+
+const loginJS="// ISPL CMS V0.2 Hotfix02-E13F.2 — Staging only\nconst msg=document.getElementById('msg');\nconst button=document.getElementById('go');\nconst wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));\nconst AGENT='http://127.0.0.1:18766';\nasync function requestJson(url,data,credentials,timeoutMs=12000){\n const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),timeoutMs);\n try{\n  const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data),credentials,signal:ctrl.signal,cache:'no-store'});\n  const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||('HTTP '+r.status));return j;\n }catch(e){if(e.name==='AbortError')throw Error('請求逾時，請檢查本機 Agent 或網路連線');throw e;}finally{clearTimeout(timer);}\n}\nconst post=(path,data)=>requestJson(path,data,'same-origin');\nconst agent=(path,data)=>requestJson(AGENT+path,data,'omit');\nbutton.addEventListener('click',async()=>{\n if(button.disabled)return;button.disabled=true;\n try{\n  const email=document.getElementById('email').value.trim();\n  msg.textContent='正在建立一次性授權挑戰……';\n  const challenge=await post('/auth/usb/start',{email});\n  if(typeof challenge.id!=='string'||typeof challenge.challenge!=='string'||!Number.isSafeInteger(challenge.expires_at))throw Error('伺服器挑戰資料格式錯誤');\n  msg.textContent='請插入 USB 金鑰（本機 Agent 必須已啟動）';\n  let signed;\n  while(Date.now()<challenge.expires_at-1000){\n   try{signed=await agent('/sign',challenge);break;}\n   catch(e){if(!/未插入|尚未找到/.test(e.message))throw e;await wait(1000);}\n  }\n  if(!signed||!signed.signature||!signed.credential_id)throw Error('等待 USB 簽章逾時');\n  await post('/auth/usb/prepare',{id:challenge.id,signature:signed.signature,credential_id:signed.credential_id});\n  msg.textContent='簽章已驗證，請拔出 USB 金鑰以完成授權。';\n  let receipt;\n  while(Date.now()<challenge.expires_at-1000){\n   const result=await agent('/removal',{id:challenge.id,credential_id:signed.credential_id});\n   if(result.removed){receipt=result.receipt;break;}\n   await wait(1000);\n  }\n  if(typeof receipt!=='string'||!receipt)throw Error('等待 USB 拔除逾時，請重新開始授權');\n  await post('/auth/usb/finish',{id:challenge.id,removal_receipt:receipt});\n  msg.textContent='授權成功，正在進入 CMS……';location.assign('/');\n }catch(e){msg.textContent='授權失敗：'+(e instanceof Error?e.message:String(e));}\n finally{button.disabled=false;}\n});\n";
+
+const homeHTML=`<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ISPL CMS Staging 驗收</title><style>body{font-family:system-ui;max-width:650px;margin:4rem auto;padding:1rem;color:#0a2d5c}button{padding:.7rem 1rem}code{background:#eee;padding:.2rem}</style><h1>ISPL CMS Staging</h1><p>USB 授權工作階段已建立。此頁僅供 E14C 登入驗收，尚未開放 CMS 編輯及 GitHub 發布。</p><p id="who">正在確認工作階段…</p><button id="logout">登出</button><script src="/staging-home.js"></script></html>`;
+const homeJS=`(async()=>{const who=document.getElementById('who');try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw Error('工作階段失效');const s=await r.json();who.textContent='管理員：'+s.actor+'（Staging）';document.getElementById('logout').onclick=async()=>{const out=await fetch('/auth/logout',{method:'POST',headers:{'x-csrf-token':s.csrf},credentials:'same-origin'});if(out.ok)location.assign('/login');else who.textContent='登出失敗';};}catch(e){who.textContent=e.message;}})();`;
+const EXPECTED_ORIGIN='https://ispl-cms-staging.karlyu.workers.dev';
+export default {async fetch(request,env){
+ const url=new URL(request.url),p=url.pathname,m=request.method;
+ if(url.origin!==EXPECTED_ORIGIN)return fail('非 Staging 網域',403);
+ if(!env.DB||!env.LOGIN_PEPPER)return fail('缺少 DB 或 LOGIN_PEPPER 設定',503);
+ try{
+  if(p==='/health'&&m==='GET'){
+   const r=await env.DB.prepare('SELECT COUNT(*) AS n FROM courses').first();
+   return json({service:'ISPL CMS E14C Staging',database:'connected',courses:r.n,production:false});
+  }
+  if(p==='/usb-login.js'&&m==='GET')return response(loginJS,200,{'content-type':'text/javascript; charset=utf-8'});
+  if(p==='/staging-home.js'&&m==='GET')return response(homeJS,200,{'content-type':'text/javascript; charset=utf-8'});
+  if(p==='/login'&&m==='GET')return response(loginHTML,200,{'content-type':'text/html; charset=utf-8'});
+  if(p==='/auth/usb/start'&&m==='POST')return await usbStart(request,env);
+  if(p==='/auth/usb/prepare'&&m==='POST')return await usbPrepare(request,env);
+  if(p==='/auth/usb/finish'&&m==='POST')return await usbFinish(request,env);
+  const user=await session(request,env);
+  if(p==='/auth/logout'&&m==='POST'){
+   if(!user||!originOk(request)||request.headers.get('x-csrf-token')!==user.csrf)return fail('拒絕操作',403);
+   await env.DB.prepare('DELETE FROM admin_sessions WHERE actor=?').bind(user.actor).run();
+   return response(JSON.stringify({ok:true}),200,{'content-type':'application/json','set-cookie':clearCookie()});
+  }
+  if(p==='/api/session'&&m==='GET')return user?json({actor:user.actor,csrf:user.csrf,production:false}):authFail();
+  if(p==='/'&&m==='GET')return user?response(homeHTML,200,{'content-type':'text/html; charset=utf-8'}):Response.redirect(url.origin+'/login',302);
+  return fail('找不到路徑',404);
+ }catch(e){console.error('ISPL E14C error',String(e));return fail('伺服器處理失敗',500);}
+}};
