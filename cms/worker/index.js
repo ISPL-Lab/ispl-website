@@ -118,6 +118,55 @@ export default {async fetch(request,env){
   if(p==='/admin/materials'&&m==='GET')return user?response(materialsHTML,200,{'content-type':'text/html; charset=utf-8'}):Response.redirect(url.origin+'/login',302);
   if(p==='/admin-materials.js'&&m==='GET')return user?response(materialsJS,200,{'content-type':'text/javascript; charset=utf-8'}):authFail();
 
+  if(p==='/api/admin/publish/commit'&&m==='POST'){
+   if(!user)return authFail();
+   if(!originOk(request)||request.headers.get('x-csrf-token')!==user.csrf)return fail('CSRF 或 Origin 不符',403);
+   if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))return fail('僅接受 JSON',415);
+   const body=await request.json().catch(()=>null);
+   if(!body||body.confirm!=='PUBLISH-ISPL-STAGING'||typeof body.expected_sha!=='string'||!/^[a-f0-9]{40}$/.test(body.expected_sha))return fail('缺少確認字串或 GitHub 檔案 SHA',400);
+   if(env.CMS_GITHUB_WRITE_ENABLED!=='true')return fail('Staging GitHub 寫入功能尚未啟用',403);
+   if(!env.CMS_GITHUB_TOKEN)return fail('尚未設定 GitHub 專用存取權杖',503);
+   const endpoint='https://api.github.com/repos/ISPL-Lab/ispl-website/contents/courses/ispl_teaching_materials.json';
+   const headers={authorization:'Bearer '+env.CMS_GITHUB_TOKEN,accept:'application/vnd.github+json','user-agent':'ISPL-CMS-Staging','x-github-api-version':'2022-11-28'};
+   const source=await fetch(endpoint+'?ref=ispl-cms-staging',{headers,redirect:'follow',cache:'no-store'});
+   if(!source.ok)return fail('GitHub 原始檔讀取失敗：'+source.status,502);
+   const file=await source.json();
+   if(file.type!=='file'||file.sha!==body.expected_sha||typeof file.content!=='string'||file.encoding!=='base64')return fail('GitHub 檔案版本已變動或格式不符，請重新預覽',409);
+   const decoded=atob(file.content.replace(/\\s/g,''));
+   const bytes=Uint8Array.from(decoded,c=>c.charCodeAt(0));
+   let catalog;try{catalog=JSON.parse(new TextDecoder().decode(bytes));}catch{return fail('GitHub 教材 JSON 無法解析',502);}
+   if(!catalog||!Array.isArray(catalog.materials)||catalog.materials.length>10000)return fail('GitHub 教材格式不符',502);
+   const query=await env.DB.prepare("SELECT m.id,m.unit,m.title,m.filename,m.version,m.drive_url,c.title AS course_title FROM materials m JOIN courses c ON c.id=m.course_id WHERE m.status='published' ORDER BY m.id LIMIT 501").all();
+   const rows=query.results||[];if(rows.length>500)return fail('D1 已發布教材超過單次發布上限',409);
+   const norm=x=>typeof x==='string'?x.trim():'';
+   const key=x=>JSON.stringify([norm(x.course),norm(x.unit),norm(x.filename)]);
+   const lookup=new Map(),seen=new Set();
+   for(const x of catalog.materials){if(!x||typeof x!=='object')return fail('GitHub 教材格式不符',502);const k=key(x);if(lookup.has(k))return fail('GitHub 存在重複教材，禁止寫入',409);lookup.set(k,x);}
+   const additions=[];
+   for(const m of rows){
+    const proposed={course:m.course_title,unit:m.unit,title:m.title,filename:m.filename,version:m.version,url:m.drive_url};
+    const k=key(proposed);if(seen.has(k))return fail('D1 存在重複教材，禁止寫入',409);seen.add(k);
+    const old=lookup.get(k);
+    if(old){
+     const same=['course','unit','filename','version','url'].every(field=>norm(old[field])===norm(proposed[field]))&&(!old.title||norm(old.title)===norm(proposed.title));
+     if(!same)return fail('存在衝突教材，整批發布已取消',409);
+    }else{
+     if(!/^https:\/\/drive\\.google\\.com\//.test(proposed.url))return fail('教材連結必須為 Google Drive HTTPS',409);
+     additions.push({...proposed,published_at:new Date().toISOString()});
+    }
+   }
+   if(additions.length===0)return json({ok:true,changed:false,added:0,branch:'ispl-cms-staging'});
+   const next={...catalog,generated_at:new Date().toISOString(),materials:[...catalog.materials,...additions]};
+   const encoded=new TextEncoder().encode(JSON.stringify(next,null,2)+'\\n');
+   let binary='';for(let i=0;i<encoded.length;i+=8192)binary+=String.fromCharCode(...encoded.subarray(i,i+8192));
+   const payload={message:'cms(staging): publish '+additions.length+' approved materials',content:btoa(binary),sha:file.sha,branch:'ispl-cms-staging'};
+   const put=await fetch(endpoint,{method:'PUT',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(payload),redirect:'follow'});
+   if(put.status===409||put.status===422)return fail('GitHub 檔案版本衝突，請重新預覽',409);
+   if(!put.ok)return fail('GitHub 寫入失敗：HTTP '+put.status,502);
+   const result=await put.json();
+   await env.DB.prepare('INSERT INTO audit_log(actor,action,detail) VALUES(?,?,?)').bind(user.actor,'materials.github_publish',JSON.stringify({branch:'ispl-cms-staging',added:additions.length,commit:result.commit?.sha||''})).run().catch(e=>console.error('Publish audit failure',String(e)));
+   return json({ok:true,changed:true,added:additions.length,branch:'ispl-cms-staging',commit:result.commit?.sha||null});
+  }
   if(p==='/api/admin/publish/preflight'&&m==='POST'){
    if(!user)return authFail();
    if(!originOk(request)||request.headers.get('x-csrf-token')!==user.csrf)return fail('拒絕操作：CSRF 或 Origin 不符',403);
