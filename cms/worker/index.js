@@ -132,7 +132,7 @@ export default {async fetch(request,env){
    if(!source.ok)return fail('GitHub 原始檔讀取失敗：'+source.status,502);
    const file=await source.json();
    if(file.type!=='file'||file.sha!==body.expected_sha||typeof file.content!=='string'||file.encoding!=='base64')return fail('GitHub 檔案版本已變動或格式不符，請重新預覽',409);
-   const decoded=atob(file.content.replace(/\\s/g,''));
+   const decoded=atob(file.content.split('\\n').join('').split('\\r').join('').split(' ').join(''));
    const bytes=Uint8Array.from(decoded,c=>c.charCodeAt(0));
    let catalog;try{catalog=JSON.parse(new TextDecoder().decode(bytes));}catch{return fail('GitHub 教材 JSON 無法解析',502);}
    if(!catalog||!Array.isArray(catalog.materials)||catalog.materials.length>10000)return fail('GitHub 教材格式不符',502);
@@ -151,13 +151,13 @@ export default {async fetch(request,env){
      const same=['course','unit','filename','version','url'].every(field=>norm(old[field])===norm(proposed[field]))&&(!old.title||norm(old.title)===norm(proposed.title));
      if(!same)return fail('存在衝突教材，整批發布已取消',409);
     }else{
-     if(!/^https:\/\/drive\\.google\\.com\//.test(proposed.url))return fail('教材連結必須為 Google Drive HTTPS',409);
+     if(typeof proposed.url!=='string'||!proposed.url.startsWith('https://drive.google.com/'))return fail('教材連結必須為 Google Drive HTTPS',409);
      additions.push({...proposed,published_at:new Date().toISOString()});
     }
    }
    if(additions.length===0)return json({ok:true,changed:false,added:0,branch:'ispl-cms-staging'});
    const next={...catalog,generated_at:new Date().toISOString(),materials:[...catalog.materials,...additions]};
-   const encoded=new TextEncoder().encode(JSON.stringify(next,null,2)+'\\n');
+   const encoded=new TextEncoder().encode(JSON.stringify(next,null,2)+String.fromCharCode(10));
    let binary='';for(let i=0;i<encoded.length;i+=8192)binary+=String.fromCharCode(...encoded.subarray(i,i+8192));
    const payload={message:'cms(staging): publish '+additions.length+' approved materials',content:btoa(binary),sha:file.sha,branch:'ispl-cms-staging'};
    const put=await fetch(endpoint,{method:'PUT',headers:{...headers,'content-type':'application/json'},body:JSON.stringify(payload),redirect:'follow'});
