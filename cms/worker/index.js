@@ -121,7 +121,7 @@ export default {async fetch(request,env){
   if(p==='/api/admin/publish/preview'&&m==='GET'){
    if(!user)return authFail();
    const source='https://raw.githubusercontent.com/ISPL-Lab/ispl-website/ispl-cms-staging/courses/ispl_teaching_materials.json';
-   const gh=await fetch(source,{headers:{accept:'application/json'},redirect:'error',cf:{cacheTtl:0}});
+   const gh=await fetch(source,{headers:{accept:'application/json'},redirect:'follow',cf:{cacheTtl:0}});
    if(!gh.ok)return fail('GitHub 教材清單讀取失敗：'+gh.status,502);
    const raw=await gh.text();
    if(raw.length>2000000)return fail('GitHub 教材清單過大',502);
