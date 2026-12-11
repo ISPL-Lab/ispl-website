@@ -117,6 +117,36 @@ export default {async fetch(request,env){
   if(p==='/admin-courses.js'&&m==='GET')return user?response(coursesJS,200,{'content-type':'text/javascript; charset=utf-8'}):authFail();
   if(p==='/admin/materials'&&m==='GET')return user?response(materialsHTML,200,{'content-type':'text/html; charset=utf-8'}):Response.redirect(url.origin+'/login',302);
   if(p==='/admin-materials.js'&&m==='GET')return user?response(materialsJS,200,{'content-type':'text/javascript; charset=utf-8'}):authFail();
+
+  if(p==='/api/admin/publish/preview'&&m==='GET'){
+   if(!user)return authFail();
+   const source='https://raw.githubusercontent.com/ISPL-Lab/ispl-website/ispl-cms-staging/courses/ispl_teaching_materials.json';
+   const gh=await fetch(source,{headers:{accept:'application/json'},redirect:'error',cf:{cacheTtl:0}});
+   if(!gh.ok)return fail('GitHub 教材清單讀取失敗：'+gh.status,502);
+   const raw=await gh.text();
+   if(raw.length>2000000)return fail('GitHub 教材清單過大',502);
+   let catalog;try{catalog=JSON.parse(raw);}catch{return fail('GitHub JSON 無法解析',502);}
+   if(!catalog||!Array.isArray(catalog.materials)||catalog.materials.length>10000)return fail('GitHub 教材格式不符',502);
+   const existing=catalog.materials;
+   const q=await env.DB.prepare("SELECT m.id,m.unit,m.title,m.filename,m.version,m.drive_url,c.title AS course_title FROM materials m JOIN courses c ON c.id=m.course_id WHERE m.status='published' ORDER BY m.id LIMIT 500").all();
+   const records=q.results||[],norm=x=>typeof x==='string'?x.trim():'';
+   const key=x=>JSON.stringify([norm(x.course),norm(x.unit),norm(x.filename)]);
+   const lookup=new Map(),matched=new Set(),results=[];
+   for(const x of existing){if(!x||typeof x!=='object')return fail('GitHub 教材項目無效',502);const k=key(x);lookup.set(k,[...(lookup.get(k)||[]),x]);}
+   for(const m of records){
+    const proposed={course:m.course_title,unit:m.unit,title:m.title,filename:m.filename,version:m.version,url:m.drive_url};
+    const k=key(proposed),matches=lookup.get(k)||[];matched.add(k);
+    let action='add',reason='GitHub 尚無相同課程、單元及檔名';
+    if(matches.length>1){action='conflict';reason='GitHub 存在重複教材';}
+    else if(matches.length===1){
+     const old=matches[0];
+     const same=['course','unit','filename','version','url'].every(field=>norm(old[field])===norm(proposed[field]))&&(!old.title||norm(old.title)===norm(proposed.title));
+     action=same?'keep':'conflict';reason=same?'無須變更':'版本、連結或標題不同，需人工確認';
+    }
+    results.push({id:m.id,action,reason,proposed});
+   }
+   return json({read_only:true,source,branch:'ispl-cms-staging',github_existing:existing.length,d1_published:records.length,preserved_existing:existing.filter(x=>!matched.has(key(x))).length,results,summary:{add:results.filter(x=>x.action==='add').length,keep:results.filter(x=>x.action==='keep').length,conflict:results.filter(x=>x.action==='conflict').length}});
+  }
   if(p==='/api/admin/materials'&&m==='GET'){
    if(!user)return authFail();
    const courseId=url.searchParams.get('course_id');
