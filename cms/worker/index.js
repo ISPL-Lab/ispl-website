@@ -121,7 +121,7 @@ export default {async fetch(request,env){
   if(p==='/api/admin/publish/preflight'&&m==='POST'){
    if(!user)return authFail();
    if(!originOk(request)||request.headers.get('x-csrf-token')!==user.csrf)return fail('拒絕操作：CSRF 或 Origin 不符',403);
-   if(!/^application\\/json(?:\\s*;|$)/i.test(request.headers.get('content-type')||''))return fail('僅接受 JSON',415);
+   if(!(request.headers.get('content-type')||'').toLowerCase().startsWith('application/json'))return fail('僅接受 JSON',415);
    const input=await request.json().catch(()=>null);
    if(!input||input.confirm!=='ISPL-STAGING-PREFLIGHT')return fail('缺少明確的 Staging 預檢確認',400);
    const source='https://raw.githubusercontent.com/ISPL-Lab/ispl-website/ispl-cms-staging/courses/ispl_teaching_materials.json';
